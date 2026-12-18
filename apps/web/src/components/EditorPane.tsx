@@ -16,6 +16,7 @@ import {
   RotateCcw,
   Trash2,
   ReplaceAll,
+  Mic,
   Paperclip,
   Pencil,
   Sparkles,
@@ -41,6 +42,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { EditorTableContextMenu } from "@/components/EditorTableContextMenu";
+import { DetailsRailTooltip } from "@/components/editor/DetailsRailTooltip";
 import { ClipboardCopyNotice } from "@/components/ClipboardCopyNotice";
 import { MemoEditorHeaderActions } from "@/components/MemoEditorHeaderActions";
 import { MemoEditorMetadataRow } from "@/components/MemoEditorMetadataRow";
@@ -207,6 +209,14 @@ import {
   type MemoDocumentActionRequest,
   type ShortcutSettings,
 } from "@/lib/app-helpers";
+import {
+  DEFAULT_FOCUS_ZOOM,
+  FOCUS_ZOOM_INDICATOR_DURATION_MS,
+  formatFocusZoomPercent,
+  isFocusZoomResetShortcut,
+  isFocusZoomWheelGesture,
+  stepFocusZoom,
+} from "@/lib/focus-mode-zoom";
 import { ThemeBlock } from "./ThemeBlock";
 import { PhonePreviewGlyph } from "./PhonePreviewGlyph";
 import { DeferredToolLoading } from "./DeferredToolLoading";
@@ -237,7 +247,7 @@ import {
   parseHeadingAnchorHref,
   scrollEditorToHeadingAnchor,
 } from "@/lib/editor-heading-anchor";
-import { pasteBlockMarkdown, shouldPreferClipboardTableOverFiles } from "@/lib/markdown-text-paste";
+import { pasteBlockMarkdown, pasteExternalVideoEmbed, extractStandaloneBookmarkPasteUrl, shouldPreferClipboardTableOverFiles } from "@/lib/markdown-text-paste";
 import { MEMO_ID_REMAPPED_EVENT, MEMO_SYNC_ACKNOWLEDGED_EVENT } from "@/lib/sync-events";
 import { useStandaloneMobileEditor } from "@/hooks/useStandaloneMobileEditor";
 import { statusSettleMotion } from "@/lib/motion";
@@ -277,6 +287,10 @@ import { imageSelectionKey } from "./editor/image-selection";
 import { PdfAttachment } from "./editor/PdfAttachment";
 import { FileAttachment } from "./editor/FileAttachment";
 import { createPluginEmbedExtension } from "./editor/PluginEmbed";
+import { createVideoEmbedExtension } from "./editor/VideoEmbedNode";
+import { createBookmarkCardExtension } from "./editor/BookmarkCardNode";
+import { createEmbeddedCanvasExtension, requestAutoEditNextEmbeddedCanvas } from "./editor/EmbeddedCanvasNode";
+import { BOOKMARK_CARD_NODE_TYPE, EMBEDDED_CANVAS_NODE_TYPE } from "@edgeever/shared";
 import { useEditorDocumentActions } from "./editor/useEditorDocumentActions";
 import { useEditorSaveStatus } from "./editor/useEditorSaveStatus";
 import { getEditorSaveChrome } from "./editor/editor-save-chrome";
@@ -311,6 +325,7 @@ import {
   getWritableEditorMemoFields,
   resolveEditorDraftState,
   shouldReplaceEditorDocument,
+  updateEditorMemoFieldsForRenderedMemo,
   type EditorMemoFields,
 } from "./editor/editor-draft-state";
 import {
@@ -325,7 +340,13 @@ import {
   type ResourceDialogState,
   type ResourceMenuTarget,
 } from "./editor/useEditorResourceActions";
-import { useEditorResourceUpload } from "./editor/useEditorResourceUpload";
+import {
+  useEditorResourceUpload,
+  type InsertedEditorResource,
+} from "./editor/useEditorResourceUpload";
+import { EditorVoiceRecorderBar } from "./editor/EditorVoiceRecorderBar";
+import { useEditorVoiceRecorder, type VoiceRecordingNoticeCode } from "./editor/useEditorVoiceRecorder";
+import { downloadVoiceRecordingFallback } from "./editor/voice-recorder";
 import { useEditorLinkAndMathDialogs } from "./editor/useEditorLinkAndMathDialogs";
 import { useEditorAttachmentTranscript } from "./editor/useEditorAttachmentTranscript";
 import { removeAttachmentAt, renameAttachmentAt } from "./editor/attachment-editor-range";
@@ -516,6 +537,23 @@ const RichEditorPane = ({
   // synchronously during hydration, before a new title/tags render can commit.
   const [memoFields, setMemoFields] = useState<EditorMemoFields>({ memoId: null, title: "", tagsText: "" });
   const memoFieldsRef = useRef(memoFields);
+  const [focusZoom, setFocusZoom] = useState(DEFAULT_FOCUS_ZOOM);
+  const [focusZoomVisible, setFocusZoomVisible] = useState(false);
+  const focusZoomRef = useRef(focusZoom);
+  focusZoomRef.current = focusZoom;
+  const desktopFocusModeRef = useRef(Boolean(desktopFocusMode));
+  desktopFocusModeRef.current = Boolean(desktopFocusMode);
+  const focusZoomHideTimerRef = useRef<number | null>(null);
+  const showFocusZoomIndicator = useCallback(() => {
+    setFocusZoomVisible(true);
+    if (focusZoomHideTimerRef.current !== null) {
+      window.clearTimeout(focusZoomHideTimerRef.current);
+    }
+    focusZoomHideTimerRef.current = window.setTimeout(() => {
+      focusZoomHideTimerRef.current = null;
+      setFocusZoomVisible(false);
+    }, FOCUS_ZOOM_INDICATOR_DURATION_MS);
+  }, []);
   memoFieldsRef.current = memoFields;
   const { memoId: fieldsMemoId, title, tagsText } = memoFields;
   const {
@@ -863,8 +901,11 @@ const RichEditorPane = ({
       "current-time": "",
       "current-date-time": "",
       attachment: "",
+      "voice-recording": "",
       "note-link": "",
       "external-link": "",
+      "bookmark-card": "",
+      "embedded-whiteboard": "",
     },
   });
   slashCommandLabelsRef.current = {
@@ -899,15 +940,21 @@ const RichEditorPane = ({
       "current-time": t("slashMenu.items.currentTime"),
       "current-date-time": t("slashMenu.items.currentDateTime"),
       attachment: t("editorToolbar.attachment"),
+      "voice-recording": t("editorToolbar.voiceRecording"),
       "note-link": t("editorToolbar.noteLink"),
       "external-link": t("editorToolbar.externalLink"),
+      "bookmark-card": t("slashMenu.items.bookmarkCard"),
+      "embedded-whiteboard": t("editorToolbar.embeddedWhiteboard"),
     },
   };
+  const insertEmbeddedWhiteboardRef = useRef<() => void>(() => undefined);
+  const startVoiceRecordingRef = useRef<() => void>(() => undefined);
   const slashCommandActionsRef = useRef<SlashCommandActions | null>(null);
   if (!slashCommandActionsRef.current) {
     slashCommandActionsRef.current = {
       openAi: () => openAiAssistantRef.current(),
       openAttachmentPicker: () => fileInputRef.current?.click(),
+      startVoiceRecording: () => startVoiceRecordingRef.current(),
       openExternalLinkPicker: () => openExternalLinkDialogRef.current(),
       openNoteLinkPicker: () => {
         setNoteLinkPickerError(null);
@@ -915,6 +962,7 @@ const RichEditorPane = ({
         setNoteLinkPickerOpen(true);
       },
       openMathFormula: (kind, range) => openMathFormulaRef.current(kind, range),
+      insertEmbeddedWhiteboard: () => insertEmbeddedWhiteboardRef.current(),
     };
   }
   const slashCommandExtensionRef = useRef<ReturnType<typeof createSlashCommandExtension> | null>(null);
@@ -1204,6 +1252,21 @@ const RichEditorPane = ({
   const currentNoteIdRef = useRef<string | null>(memo?.id ?? null);
   currentNoteIdRef.current = memo?.id ?? null;
   const pluginEmbedExtension = useMemo(() => createPluginEmbedExtension(pluginHost), [pluginHost]);
+  const videoEmbedExtension = useMemo(
+    () => createVideoEmbedExtension({ resolveShortUrl: (url) => api.resolveVideoShortUrl(url) }),
+    [],
+  );
+  const bookmarkCardExtension = useMemo(
+    () => createBookmarkCardExtension({ fetchLinkPreview: (url) => api.fetchLinkPreview(url) }),
+    [],
+  );
+  const embeddedCanvasExtension = useMemo(
+    () => createEmbeddedCanvasExtension({
+      getMemoId: () => currentNoteIdRef.current,
+      repository,
+    }),
+    [repository],
+  );
   const inlineFieldExtension = useMemo(
     () => createInlineFieldExtension(i18n.getFixedT(i18n.language), {
       pluginHost,
@@ -1225,6 +1288,9 @@ const RichEditorPane = ({
         pdf: PdfAttachment,
         file: FileAttachment,
         pluginEmbed: pluginEmbedExtension,
+        videoEmbed: videoEmbedExtension,
+        bookmarkCard: bookmarkCardExtension,
+        embeddedCanvas: embeddedCanvasExtension,
         table: { table: { renderWrapper: true } },
       }),
       EdgeEverLink.configure({ openOnClick: false }),
@@ -1259,6 +1325,13 @@ const RichEditorPane = ({
       handleKeyDown: (view, event) => {
         if (view.editable) {
           const headingLevel = headingShortcutLevelFromEvent(event);
+          if (
+            headingLevel === 0
+            && desktopFocusModeRef.current
+            && focusZoomRef.current !== DEFAULT_FOCUS_ZOOM
+          ) {
+            return false;
+          }
           if (
             headingLevel !== null
             && applyHeadingLevelShortcut(view.state, view.dispatch, headingLevel)
@@ -1383,7 +1456,22 @@ const RichEditorPane = ({
         const files = getResourceFilesFromDataTransfer(event.clipboardData);
 
         if (files.length === 0 || shouldPreferClipboardTableOverFiles(event.clipboardData, files)) {
-          return pasteBlockMarkdown(view, event.clipboardData);
+          if (pasteExternalVideoEmbed(view, event.clipboardData)) return true;
+          const bookmarkPasteUrl = extractStandaloneBookmarkPasteUrl(view, event.clipboardData);
+          const handledBlock = pasteBlockMarkdown(view, event.clipboardData);
+          if (bookmarkPasteUrl && !handledBlock && memoRef.current?.id) {
+            const targetMemoId = memoRef.current.id;
+            setPastedBookmarkPrompt({ memoId: targetMemoId, url: bookmarkPasteUrl });
+            if (pastedBookmarkDismissTimerRef.current !== null) {
+              window.clearTimeout(pastedBookmarkDismissTimerRef.current);
+            }
+            pastedBookmarkDismissTimerRef.current = window.setTimeout(() => {
+              setPastedBookmarkPrompt((current) => (current?.url === bookmarkPasteUrl ? null : current));
+            }, 8000);
+          } else {
+            setPastedBookmarkPrompt(null);
+          }
+          return handledBlock;
         }
 
         event.preventDefault();
@@ -1565,12 +1653,77 @@ const RichEditorPane = ({
     setNoteLinkQuery("");
   }, [editor, effectiveReadOnly, getNoteLinkInsertBlockedMessage, memo?.id, t, validateTargetForInsert]);
 
+  insertEmbeddedWhiteboardRef.current = () => {
+    if (!isEditorReady(editor) || effectiveReadOnly || useMarkdownSourceEditor || useMobilePlainTextEditor) {
+      return;
+    }
+    requestAutoEditNextEmbeddedCanvas();
+    editor
+      .chain()
+      .focus()
+      .insertContent([
+        { type: EMBEDDED_CANVAS_NODE_TYPE, attrs: { kind: "whiteboard" } },
+        { type: "paragraph" },
+      ])
+      .run();
+  };
+
+  const [pastedBookmarkPrompt, setPastedBookmarkPrompt] = useState<{ memoId: string; url: string } | null>(null);
+  const pastedBookmarkDismissTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setPastedBookmarkPrompt(null);
+  }, [memo?.id]);
+
+  useEffect(() => () => {
+    if (pastedBookmarkDismissTimerRef.current !== null) {
+      window.clearTimeout(pastedBookmarkDismissTimerRef.current);
+    }
+  }, []);
+
+  const convertPastedUrlToBookmarkCard = useCallback(() => {
+    const prompt = pastedBookmarkPrompt;
+    setPastedBookmarkPrompt(null);
+    if (!prompt || !isEditorReady(editor) || effectiveReadOnly || memoRef.current?.id !== prompt.memoId) {
+      return;
+    }
+    let replaced = false;
+    editor.state.doc.descendants((node, pos) => {
+      if (replaced || node.type.name !== "paragraph") return true;
+      const text = node.textContent.trim();
+      const hasMatchingLink = text === prompt.url || (() => {
+        let matched = false;
+        node.forEach((child) => {
+          if (child.isText && child.marks.some((mark) => mark.type.name === "link" && mark.attrs?.href === prompt.url)) {
+            matched = true;
+          }
+        });
+        return matched && text.length > 0 && text.length <= 2000 && !/\s/.test(text);
+      })();
+      if (!hasMatchingLink) return false;
+      editor
+        .chain()
+        .focus()
+        .insertContentAt(
+          { from: pos, to: pos + node.nodeSize },
+          [
+            { type: BOOKMARK_CARD_NODE_TYPE, attrs: { url: prompt.url } },
+            { type: "paragraph" },
+          ],
+        )
+        .run();
+      replaced = true;
+      return false;
+    });
+  }, [editor, effectiveReadOnly, pastedBookmarkPrompt]);
+
   const {
     externalLinkDialogOpen,
     setExternalLinkDialogOpen,
     externalLinkDraft,
     openExternalLinkDialog,
     applyExternalLink,
+    applyBookmarkCard,
     removeExternalLink,
     externalLinkActive,
     mathFormulaOpen,
@@ -1938,6 +2091,7 @@ const RichEditorPane = ({
     regexInvalid: noteSearchRegexInvalid,
     toggleRegex: toggleNoteSearchRegex,
     closeSearch: closeNoteSearch,
+    focusRequestToken: noteSearchFocusRequestToken,
     inputRef: noteSearchInputRef,
     matchLabel: noteSearchMatchLabel,
     matches: noteSearchMatches,
@@ -2423,6 +2577,13 @@ const RichEditorPane = ({
     }
 
     const previousMemo = memoRef.current;
+    if (
+      editingMemoIdRef.current
+      && editingMemoIdRef.current !== memo.id
+      && isEditorInstanceHydratedForMemo(editorInstanceMemoIdentityRef.current, editingMemoIdRef.current, memo.id)
+    ) {
+      return;
+    }
     const sameMemo = editingMemoIdRef.current === memo.id;
 
     if (!sameMemo) {
@@ -2744,10 +2905,12 @@ const RichEditorPane = ({
 
     const syncHeadingShortcutTarget = () => {
       const surface = headingShortcutSurfaceRef.current;
-      const active = editor.isEditable
+      const active = (
+        editor.isEditable
         && editor.isFocused
         && !surface.markdown
-        && !surface.plainText;
+        && !surface.plainText
+      ) || (desktopFocusModeRef.current && focusZoomRef.current !== DEFAULT_FOCUS_ZOOM);
       window.edgeeverDesktop?.setRichTextHeadingShortcutActive?.(active);
     };
     editor.on("focus", syncHeadingShortcutTarget);
@@ -2758,11 +2921,17 @@ const RichEditorPane = ({
       editor.off("blur", syncHeadingShortcutTarget);
       window.edgeeverDesktop?.setRichTextHeadingShortcutActive?.(false);
     };
-  }, [editor, effectiveReadOnly, hydratedEditorMemoId, memo, useMarkdownSourceEditor, useMobilePlainTextEditor]);
+  }, [desktopFocusMode, editor, effectiveReadOnly, focusZoom, hydratedEditorMemoId, memo, useMarkdownSourceEditor, useMobilePlainTextEditor]);
 
   useEffect(() => {
     const unsubscribe = window.edgeeverDesktop?.onHeadingShortcut?.((level) => {
       if (level !== 0) return;
+      if (desktopFocusModeRef.current && focusZoomRef.current !== DEFAULT_FOCUS_ZOOM) {
+        focusZoomRef.current = DEFAULT_FOCUS_ZOOM;
+        setFocusZoom(DEFAULT_FOCUS_ZOOM);
+        showFocusZoomIndicator();
+        return;
+      }
       const surface = headingShortcutSurfaceRef.current;
       if (surface.markdown || surface.plainText) return;
       const current = editorRef.current;
@@ -2777,6 +2946,66 @@ const RichEditorPane = ({
       applyHeadingLevelShortcut(current.state, editorView.dispatch, 0);
     });
     return () => unsubscribe?.();
+  }, [showFocusZoomIndicator]);
+
+  useEffect(() => {
+    if (!desktopFocusMode) {
+      if (focusZoomHideTimerRef.current !== null) {
+        window.clearTimeout(focusZoomHideTimerRef.current);
+        focusZoomHideTimerRef.current = null;
+      }
+      focusZoomRef.current = DEFAULT_FOCUS_ZOOM;
+      setFocusZoom(DEFAULT_FOCUS_ZOOM);
+      setFocusZoomVisible(false);
+      return;
+    }
+
+    const handleFocusZoomKeyDown = (event: KeyboardEvent) => {
+      if (!isFocusZoomResetShortcut(event)) return;
+      const activeEditor = editorRef.current;
+      const surface = headingShortcutSurfaceRef.current;
+      const richTextFocused = Boolean(
+        activeEditor
+        && !activeEditor.isDestroyed
+        && activeEditor.isEditable
+        && activeEditor.isFocused
+        && !surface.markdown
+        && !surface.plainText
+      );
+      if (focusZoomRef.current === DEFAULT_FOCUS_ZOOM && richTextFocused) return;
+      event.preventDefault();
+      focusZoomRef.current = DEFAULT_FOCUS_ZOOM;
+      setFocusZoom(DEFAULT_FOCUS_ZOOM);
+      showFocusZoomIndicator();
+    };
+
+    window.addEventListener("keydown", handleFocusZoomKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleFocusZoomKeyDown);
+    };
+  }, [desktopFocusMode, showFocusZoomIndicator]);
+
+  useEffect(() => {
+    if (!desktopFocusMode || !editorScrollContainer) return;
+    const handleFocusZoomWheel = (event: WheelEvent) => {
+      if (!isFocusZoomWheelGesture(event)) return;
+      event.preventDefault();
+      const nextZoom = stepFocusZoom(focusZoomRef.current, event.deltaY);
+      focusZoomRef.current = nextZoom;
+      setFocusZoom(nextZoom);
+      showFocusZoomIndicator();
+    };
+    editorScrollContainer.addEventListener("wheel", handleFocusZoomWheel, { passive: false });
+    return () => {
+      editorScrollContainer.removeEventListener("wheel", handleFocusZoomWheel);
+    };
+  }, [desktopFocusMode, editorScrollContainer, showFocusZoomIndicator]);
+
+  useEffect(() => () => {
+    if (focusZoomHideTimerRef.current !== null) {
+      window.clearTimeout(focusZoomHideTimerRef.current);
+      focusZoomHideTimerRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -3436,6 +3665,89 @@ const RichEditorPane = ({
     t,
   });
 
+  const canRecordVoice = Boolean(memo?.id && !effectiveReadOnly && !useMarkdownSourceEditor && !useMobilePlainTextEditor);
+
+  const handleSaveVoiceRecording = useCallback(async (
+    file: File,
+    { autoTranscribe, originMemoId }: { autoTranscribe: boolean; originMemoId: string },
+  ): Promise<{ notice?: VoiceRecordingNoticeCode | null }> => {
+    const activeEditor = editorRef.current;
+    if (
+      memoRef.current?.id !== originMemoId
+      || !isEditorReady(activeEditor)
+      || !activeEditor.isEditable
+    ) {
+      downloadVoiceRecordingFallback(file);
+      return { notice: "noteChangedDownloaded" };
+    }
+
+    const insertedItems = await new Promise<InsertedEditorResource[]>((resolve) => {
+      let captured: InsertedEditorResource[] = [];
+      const queued = insertResourceFiles([file], undefined, {
+        onInserted: (items) => {
+          captured = items;
+        },
+        onSettled: () => resolve(captured),
+      });
+      if (!queued) resolve([]);
+    });
+
+    const inserted = insertedItems[0];
+    if (!inserted) {
+      downloadVoiceRecordingFallback(file);
+      throw new Error("Voice recording upload failed");
+    }
+
+    if (!autoTranscribe) return {};
+
+    try {
+      const settings = await queryClient.fetchQuery({
+        queryKey: ["ai-transcription-settings"],
+        queryFn: api.getAiTranscriptionSettings,
+        staleTime: 30_000,
+      });
+      const hasConfiguredSpeechModel = Boolean(
+        settings.enabled
+        && settings.defaultModelId
+        && settings.providers.some((provider) => (
+          provider.isEnabled
+          && provider.hasApiKey
+          && provider.models.some((model) => model.id === settings.defaultModelId)
+        )),
+      );
+      if (!hasConfiguredSpeechModel) {
+        return { notice: "savedWithoutSpeechService" };
+      }
+      void handleResourceTranscribe({
+        kind: "attachment",
+        url: inserted.url,
+        filename: inserted.filename,
+        resourceId: inserted.resourceId,
+        position: { left: 0, top: 0, placement: "below" },
+      }, inserted.file);
+      return {};
+    } catch {
+      return { notice: "savedWithoutSpeechService" };
+    }
+  }, [editorRef, handleResourceTranscribe, insertResourceFiles, memoRef, queryClient]);
+
+  const voiceRecorder = useEditorVoiceRecorder({
+    memoId: memo?.id,
+    canRecord: canRecordVoice,
+    onSaveRecording: handleSaveVoiceRecording,
+  });
+  startVoiceRecordingRef.current = () => {
+    void voiceRecorder.startRecording();
+  };
+  const isVoiceRecordingActive = voiceRecorder.status === "recording" || voiceRecorder.status === "paused";
+  const handleToggleVoiceRecording = useCallback(() => {
+    if (isVoiceRecordingActive) {
+      voiceRecorder.stopAndSaveRecording();
+      return;
+    }
+    void voiceRecorder.startRecording();
+  }, [isVoiceRecordingActive, voiceRecorder]);
+
   const showResourceCopyNotice = useCallback((status: "copied" | "error") => {
     if (resourceCopyNoticeTimerRef.current !== null) window.clearTimeout(resourceCopyNoticeTimerRef.current);
     setResourceCopyNotice(status);
@@ -3995,6 +4307,11 @@ const RichEditorPane = ({
             showTextField={externalLinkDraft.showTextField}
             canRemove={externalLinkDraft.canRemove}
             onApply={applyExternalLink}
+            onApplyBookmark={
+              !useMarkdownSourceEditor && !useMobilePlainTextEditor
+                ? applyBookmarkCard
+                : undefined
+            }
             onRemove={removeExternalLink}
           />
         </Suspense>
@@ -4098,12 +4415,24 @@ const RichEditorPane = ({
                 value={title}
                 readOnly={effectiveReadOnly}
                 onValueChange={(nextTitle) => {
-                  if (memoFieldsRef.current.memoId === memo.id) memoFieldsRef.current = { ...memoFieldsRef.current, title: nextTitle };
-                  setMemoFields((fields) => fields.memoId === memo.id
-                    ? { ...fields, title: nextTitle }
-                    : fields);
+                  const nextFields = updateEditorMemoFieldsForRenderedMemo(
+                    memoFieldsRef.current,
+                    editorInstanceMemoIdentityRef.current,
+                    memo.id,
+                    memoRef.current?.id,
+                    { title: nextTitle },
+                  );
+                  if (!nextFields) return;
+                  memoFieldsRef.current = nextFields;
+                  setMemoFields((fields) => updateEditorMemoFieldsForRenderedMemo(
+                    fields,
+                    editorInstanceMemoIdentityRef.current,
+                    memo.id,
+                    memoRef.current?.id,
+                    { title: nextTitle },
+                  ) ?? fields);
                   updatePropertyField("title", nextTitle);
-                  persistCurrentDraft(nextTitle, tagsText, getMobilePlainTextValue());
+                  persistCurrentDraft(nextTitle, nextFields.tagsText, getMobilePlainTextValue());
                   markDirty();
                 }}
                 placeholder={t("common.untitledMemo")}
@@ -4124,12 +4453,24 @@ const RichEditorPane = ({
             onMobileNotebookPickerOpenChange={setMobileNotebookSheetOpen}
             onNotebookChange={handleNotebookChange}
             onTagsChange={(nextTagsText) => {
-              if (memoFieldsRef.current.memoId === memo.id) memoFieldsRef.current = { ...memoFieldsRef.current, tagsText: nextTagsText };
-              setMemoFields((fields) => fields.memoId === memo.id
-                ? { ...fields, tagsText: nextTagsText }
-                : fields);
+              const nextFields = updateEditorMemoFieldsForRenderedMemo(
+                memoFieldsRef.current,
+                editorInstanceMemoIdentityRef.current,
+                memo.id,
+                memoRef.current?.id,
+                { tagsText: nextTagsText },
+              );
+              if (!nextFields) return;
+              memoFieldsRef.current = nextFields;
+              setMemoFields((fields) => updateEditorMemoFieldsForRenderedMemo(
+                fields,
+                editorInstanceMemoIdentityRef.current,
+                memo.id,
+                memoRef.current?.id,
+                { tagsText: nextTagsText },
+              ) ?? fields);
               updatePropertyField("tags", parseTagsText(nextTagsText));
-              persistCurrentDraft(title, nextTagsText, getMobilePlainTextValue());
+              persistCurrentDraft(nextFields.title, nextTagsText, getMobilePlainTextValue());
               markDirty();
             }}
             densityKey={rowTableLink?.title ?? ""}
@@ -4244,7 +4585,7 @@ const RichEditorPane = ({
             </div>
             <MemoEditorToolbarDivider className="mx-0.5 hidden h-4 sm:block" />
             <div className="flex items-center gap-0.5">
-            {showCompactDocumentOutline && memo && hydratedEditorMemoId === memo.id && (
+            {showCompactDocumentOutline && memo && editorIsHydratedForCurrentMemo && (
               <EditorOutlineDrawer
                 key={`drawer-${memo.id}`}
                 memoId={memo.id}
@@ -4391,6 +4732,20 @@ const RichEditorPane = ({
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Paperclip className="h-4 w-4" />
+              </Button>
+            )}
+            {mobileEditingActive && canRecordVoice && (
+              <Button
+                className="sm:hidden"
+                size="icon"
+                variant={isVoiceRecordingActive ? "soft" : "ghost"}
+                title={isVoiceRecordingActive ? t("voiceRecorder.stopAndInsert") : t("editorToolbar.voiceRecording")}
+                aria-label={isVoiceRecordingActive ? t("voiceRecorder.stopAndInsert") : t("editorToolbar.voiceRecording")}
+                aria-pressed={isVoiceRecordingActive}
+                disabled={mobileDoneDisabled || effectiveReadOnly || voiceRecorder.status === "saving"}
+                onClick={handleToggleVoiceRecording}
+              >
+                <Mic className={cn("h-4 w-4", isVoiceRecordingActive && "text-rose-600")} />
               </Button>
             )}
             {mobileEditingActive && !readOnly && (
@@ -4665,6 +5020,7 @@ const RichEditorPane = ({
           <Suspense fallback={null}>
             <EditorNoteSearchBar
               inputRef={noteSearchInputRef}
+              focusRequestToken={noteSearchFocusRequestToken}
               query={noteSearchQuery}
               replacement={noteSearchReplacement}
               replaceOpen={noteSearchReplaceOpen}
@@ -4693,6 +5049,8 @@ const RichEditorPane = ({
             onMarkdownModeChange={handleMarkdownModeChange}
             markdownModeShortcut={shortcutSettings.toggleEditorMode}
             onPickAttachment={() => fileInputRef.current?.click()}
+            onRecordAudio={canRecordVoice ? handleToggleVoiceRecording : undefined}
+            recordingAudio={isVoiceRecordingActive}
             onPickExternalLink={openExternalLinkDialog}
             externalLinkActive={externalLinkActive}
             onPickNoteLink={() => {
@@ -4701,6 +5059,7 @@ const RichEditorPane = ({
               setNoteLinkPickerOpen(true);
             }}
             onPickMathFormula={() => openMathFormula()}
+            onInsertEmbeddedWhiteboard={() => insertEmbeddedWhiteboardRef.current()}
             pluginTaskActions={pluginTaskActions}
           />
         )}
@@ -4709,6 +5068,48 @@ const RichEditorPane = ({
             {t("editor.readingStyleSaveFailed")}
           </p>
         )}
+        {pastedBookmarkPrompt && pastedBookmarkPrompt.memoId === memo.id && !effectiveReadOnly && !useMarkdownSourceEditor && !useMobilePlainTextEditor ? (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/90 px-4 py-1.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-200"
+          >
+            <span className="truncate">{t("bookmarkCard.pastePrompt")}</span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs"
+                onClick={convertPastedUrlToBookmarkCard}
+              >
+                {t("bookmarkCard.convertAction")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs text-slate-500"
+                onClick={() => setPastedBookmarkPrompt(null)}
+              >
+                {t("common.close")}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+        <EditorVoiceRecorderBar
+          status={voiceRecorder.status}
+          elapsedSeconds={voiceRecorder.elapsedSeconds}
+          canPause={voiceRecorder.canPause}
+          autoTranscribe={voiceRecorder.autoTranscribe}
+          errorCode={voiceRecorder.errorCode}
+          noticeCode={voiceRecorder.noticeCode}
+          onAutoTranscribeChange={voiceRecorder.setAutoTranscribe}
+          onPause={voiceRecorder.pauseRecording}
+          onResume={voiceRecorder.resumeRecording}
+          onStopAndSave={voiceRecorder.stopAndSaveRecording}
+          onCancel={voiceRecorder.cancelRecording}
+          onDismissFeedback={voiceRecorder.clearFeedback}
+        />
         <EditorSaveRecoveryBanner
           saveState={saveState}
           conflictReason={saveConflictReason}
@@ -4723,6 +5124,16 @@ const RichEditorPane = ({
       </header>
 
       <div className="relative min-h-0 min-w-0 flex-1">
+      {desktopFocusMode && focusZoomVisible && (
+        <div
+          className="pointer-events-none absolute right-5 top-3 z-30 rounded-full border border-slate-200/90 bg-card/95 px-3 py-1 text-xs font-semibold tabular-nums text-slate-700 shadow-sm backdrop-blur-sm dark:border-slate-700 dark:text-slate-200"
+          role="status"
+          aria-live="polite"
+          data-focus-zoom-indicator=""
+        >
+          {formatFocusZoomPercent(focusZoom)}
+        </div>
+      )}
       <div
         ref={setEditorScrollContainerRef}
         onDragOver={(event) => {
@@ -4805,7 +5216,10 @@ const RichEditorPane = ({
               useMarkdownSourceEditor && "flex h-full min-h-0 flex-col",
               isDesktopColumn && "mx-auto",
             )}
-            style={isDesktopColumn ? { maxWidth: desktopFocusMode ? focusContentMaxWidth : `var(--editor-content-max-width, ${EDITOR_CONTENT_MAX_WIDTH})` } : undefined}
+            style={{
+              ...(isDesktopColumn ? { maxWidth: desktopFocusMode ? focusContentMaxWidth : `var(--editor-content-max-width, ${EDITOR_CONTENT_MAX_WIDTH})` } : {}),
+              ...(desktopFocusMode && focusZoom !== DEFAULT_FOCUS_ZOOM ? { zoom: focusZoom } : {}),
+            }}
           >
             {useMobilePlainTextEditor ? (
               <>
@@ -4930,7 +5344,9 @@ const RichEditorPane = ({
                 <EditorTableContextMenu editor={editor} readOnly={effectiveReadOnly}>
                   <AttachmentTranscriptContext.Provider value={attachmentTranscriptContext}>
                     <CodeCollapseMinLinesContext.Provider value={noteProse.codeCollapseMinLines}>
-                      <EditorContent editor={editor} />
+                      <DetailsRailTooltip label={t("editor.collapseDetails")}>
+                        <EditorContent editor={editor} />
+                      </DetailsRailTooltip>
                     </CodeCollapseMinLinesContext.Provider>
                   </AttachmentTranscriptContext.Provider>
                 </EditorTableContextMenu>
@@ -4950,7 +5366,7 @@ const RichEditorPane = ({
               />
             </Suspense>
           )}
-          {showDocumentOutline && memo && hydratedEditorMemoId === memo.id && (
+          {showDocumentOutline && memo && editorIsHydratedForCurrentMemo && (
             <EditorOutline
               key={memo.id}
               memoId={memo.id}

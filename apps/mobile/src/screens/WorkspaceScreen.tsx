@@ -1061,7 +1061,7 @@ export const WorkspaceScreen = ({
   });
 
   const localUpdateMemoMutation = useMutation({
-    mutationFn: async ({ memo, payload }: { memo: MemoDetail; payload: MobileMemoUpdatePayload }) => {
+    mutationFn: async ({ localOnly = false, memo, payload }: { localOnly?: boolean; memo: MemoDetail; payload: MobileMemoUpdatePayload }) => {
       const syncBaseMemo = await resolveLocalMemo(dataScope, memo.id) ?? memo;
       const optimisticMemo = createOptimisticMemo(syncBaseMemo, payload);
       const queuePayload = {
@@ -1074,10 +1074,10 @@ export const WorkspaceScreen = ({
         tags: optimisticMemo.tags,
       };
 
-      // Online-first: push immediately when the instance is reachable so common
-      // edits never sit in "待同步". Fall back to the durable outbox only when
-      // the network or server cannot accept the write right now.
-      if (client && !syncBaseMemo.id.startsWith("local:")) {
+      // Online-first in the foreground so common edits never sit in "待同步".
+      // Background flushes pass `localOnly: true` to persist durably to SQLite
+      // and the outbox first without risking process termination mid-HTTP.
+      if (!localOnly && client && !syncBaseMemo.id.startsWith("local:")) {
         try {
           const editSessionResponse = payload.contentMarkdown !== undefined
             ? await client.createMemoEditSession(syncBaseMemo.id)
@@ -1111,12 +1111,14 @@ export const WorkspaceScreen = ({
           const message = getMobileSyncErrorMessage(error);
 
           if (isMobileSyncConflictError(error)) {
+            await upsertLocalMemo(dataScope, optimisticMemo);
             await queueMobileMemoUpdate(syncQueueScope, queuePayload);
             await markMobileMemoUpdateConflict(syncQueueScope, syncBaseMemo.id, message);
             await refreshSyncQueueItems();
             return optimisticMemo;
           }
 
+          await upsertLocalMemo(dataScope, optimisticMemo);
           await queueMobileMemoUpdate(syncQueueScope, queuePayload);
           if (!shouldQueueMobileMemoSaveError(error)) {
             await markMobileMemoUpdateError(syncQueueScope, syncBaseMemo.id, message);
@@ -1127,6 +1129,7 @@ export const WorkspaceScreen = ({
         }
       }
 
+      await upsertLocalMemo(dataScope, optimisticMemo);
       await queueMobileMemoUpdate(syncQueueScope, queuePayload);
       await refreshSyncQueueItems();
       return optimisticMemo;
@@ -1560,11 +1563,19 @@ export const WorkspaceScreen = ({
         activeNotebookId={activeNotebookId}
         notebooks={notebooks}
         onClose={() => setNotebookPickerOpen(false)}
-        onCreate={async (name, parentId) => {
+        onCreate={async (name, parentId, appearance) => {
           if (!client) {
             throw new Error("连接尚未就绪");
           }
-          const { notebook } = await client.createNotebook({ name, parentId });
+          const created = await client.createNotebook({ name, parentId });
+          let notebook = created.notebook;
+          if (appearance && (appearance.icon !== undefined || appearance.color !== undefined)) {
+            const updated = await client.updateNotebook(notebook.id, {
+              icon: appearance.icon ?? null,
+              color: appearance.color ?? null,
+            });
+            notebook = updated.notebook;
+          }
           queryClient.setQueryData<{ notebooks: Notebook[] }>(["mobile", "notebooks"], (current) => ({
             notebooks: [...(current?.notebooks ?? []).filter((item) => item.id !== notebook.id), notebook],
           }));
@@ -1578,6 +1589,27 @@ export const WorkspaceScreen = ({
               .catch(() => undefined);
           }
           return notebook.id;
+        }}
+        onUpdateAppearance={async (notebookId, appearance) => {
+          if (!client) {
+            throw new Error("连接尚未就绪");
+          }
+          const { notebook } = await client.updateNotebook(notebookId, {
+            icon: appearance.icon,
+            color: appearance.color,
+          });
+          queryClient.setQueryData<{ notebooks: Notebook[] }>(["mobile", "notebooks"], (current) => ({
+            notebooks: (current?.notebooks ?? []).map((item) => (item.id === notebook.id ? notebook : item)),
+          }));
+          try {
+            await upsertLocalNotebook(dataScope, notebook);
+            void queryClient.invalidateQueries({ queryKey: ["mobile", "notebooks"] });
+          } catch {
+            Alert.alert("更新外观失败，请重试", "更新笔记本外观失败，本地缓存尚未保存。", [{ text: "好的" }]);
+            void syncMobileLocalMirror(client, dataScope)
+              .then(() => queryClient.invalidateQueries({ queryKey: ["mobile", "notebooks"] }))
+              .catch(() => undefined);
+          }
         }}
         onSelect={(notebookId) => {
           setStartupNotebookPending(false);
